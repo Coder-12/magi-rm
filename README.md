@@ -14,9 +14,26 @@
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-ee4c2c.svg)](https://pytorch.org/)
 [![Status](https://img.shields.io/badge/status-experimental-orange.svg)](./README.md)
 
-MAGI-RM is a research pipeline for reward modeling of LLM reasoning chains. A single shared encoder feeds two heads: a solution-level **Outcome Reward Model (ORM)** that predicts whether a complete solution is correct, and a step-level **Process Reward Model (PRM)** that scores each reasoning step (up to 15). The training code (`src/training/training_dual_rm.py`) supports gradient checkpointing, fp16 mixed precision, optional EMA, DDP and checkpoint resume; the data is a GSM8K-derived set of labeled reasoning chains.
+MAGI-RM is a research pipeline for reward modeling of LLM reasoning chains. A single shared encoder feeds two heads: a solution-level **Outcome Reward Model (ORM)** that predicts whether a complete solution is correct, and a step-level **Process Reward Model (PRM)** that scores each reasoning step (up to 15). The training code (`src/training/training_dual_rm.py`) supports gradient checkpointing, fp16 mixed precision, optional EMA, DDP and weight reload; the data is a GSM8K-derived set of LLM-labeled reasoning chains.
 
-> **Status: experimental.** No trained-model evaluation metrics are committed to this repository yet (see [Results](#results)).
+> **Status: experimental.** This repository reports no trained-model results (see [Results](#results)).
+
+## Read first: fixed defects and open limits
+
+**Fixed in December 2026.** Code before this fix cannot produce a meaningful reward model:
+
+- **Pooling.** For OPT, BOS and EOS are the same token. The "EOS" pooling therefore picked the first token, so both heads received the same vector for every input. Any model or score produced with the earlier code should be discarded.
+- **Loss and metrics.** ORM-only rows (which have no step labels) diluted the PRM losses and PRM metrics, and the consistency term pushed their outcome probability toward zero.
+- **Trainer.** The backward step failed on a float16/float32 mix in a CPU run; validation used averaged (EMA) weights that in early epochs were mostly the random initial heads; validation loss was not comparable across epochs.
+
+The fixed pipeline has been run end to end on CPU with a tiny random-weight OPT model. **It has not been rerun on a GPU with OPT-1.3B**, so there are no results after the fix.
+
+**Open limits:**
+
+- **ORM labels are LLM-judge verdicts, not answer checks.** Among training rows whose final answer is a bare number, 924 of 3,987 (23.2%) disagree with the GSM8K gold answer (val 22.0%, test 22.4%). Reproduce with `python scripts/check_orm_labels.py`. Do not treat the ORM label as outcome correctness without relabeling.
+- The model input is the solution chain only; the question is not included.
+- All step scores are predicted from one pooled vector, not from per-step positions.
+- Reload restores weights (and the optimizer if it was saved), not the epoch, step count or scheduler.
 
 ## Quick start
 
@@ -24,13 +41,16 @@ MAGI-RM is a research pipeline for reward modeling of LLM reasoning chains. A si
 git clone https://github.com/Coder-12/magi-rm.git && cd magi-rm
 python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt                       # requires Python >= 3.10
-pip install pytest matplotlib                         # needed only by the smoke tests
+pip install pytest matplotlib                         # needed only by the tests
 
-# Smoke tests (CPU, no downloads): loss forward/backward and gradient balance
+# Regression tests (CPU, no downloads)
+pytest tests/test_regressions.py
+
+# Smoke tests: loss forward/backward and gradient balance
 python tests/test_prm_orm_loss_smoke.py && python tests/test_prm_orm_loss_smoke_extended.py
 ```
 
-The smoke tests are standalone scripts that run at import time and contain no `test_*` functions, so `pytest tests -q` collects 0 tests; run the scripts directly as above. The extended script rewrites the three PNGs in `tests/`.
+The two smoke tests are standalone scripts that run at import time and contain no `test_*` functions; run them directly as above. The extended script rewrites the three PNGs in `tests/`.
 
 Train (needs a GPU and the base model path set in the config):
 
@@ -40,7 +60,7 @@ python src/training/training_dual_rm.py configs/rm_train_config.yaml
 
 ## Results
 
-No model-evaluation metrics (accuracy, AUC, step MSE, correlation) are committed in this repository: `runs/*/metrics.jsonl` hold only a creation timestamp. What is committed is the dataset split summary:
+No model-evaluation metrics (accuracy, AUC, step MSE, correlation) are reported: `runs/*/metrics.jsonl` hold only a creation timestamp. What is committed is the dataset split summary:
 
 | Split | Records | ORM positive-label ratio | Mean PRM step score |
 |-------|---------|--------------------------|---------------------|
@@ -57,31 +77,22 @@ Source: [`data/processed/split_summary.json`](./data/processed/split_summary.jso
 - Dual-head model with a shared encoder, ORM head and PRM head: [`src/models/dual_head_rm.py`](./src/models/dual_head_rm.py)
 - Gradient checkpointing, fp16 mixed precision, optional EMA (`use_ema` in [`configs/rm_train_config.yaml`](./configs/rm_train_config.yaml))
 - DDP support and Accelerate config: [`src/training/training_dual_rm.py`](./src/training/training_dual_rm.py), [`configs/accelerate_config.yaml`](./configs/accelerate_config.yaml)
-- OOM retry with reduced batch size, and checkpoint resume (`resume_from`) in the training loop
+- Weight reload from a checkpoint (`resume_from`)
 - Dataset QC reports in [`data/qc/`](./data/qc) and split integrity reports in [`data/processed/`](./data/processed)
 
 ## Repository structure
 
 ```
 magi-rm/
-├── src/            # models/, training/, data/, eval/, losses/, utils/
+├── src/            # models/, training/, data/, losses/, utils/
 ├── configs/        # training and Accelerate configs
 ├── scripts/        # data collection, labeling, QC
 ├── data/           # collected chains, splits, processed ORM/PRM sets, QC reports
 ├── runs/           # run metadata (config/env)
-├── tests/          # CPU smoke tests
-├── MODEL_CARD.md  USAGE.md  CHANGELOG.md  RELEASE_NOTES.md
+├── tests/          # CPU regression and smoke tests
+├── MODEL_CARD.md  USAGE.md  CHANGELOG.md
 └── LICENCE         # MIT
 ```
-
----
-
-## 🗺️ Roadmap
-
-- **v1.0** (Current) — Public release with core architecture, training pipeline, and evaluation suite
-- **v1.1** (Planned) — ORM class rebalancing, LoRA fine-tuning adapters, improved negative sampling
-- **v2.0** (Future) — RLHF integration for policy optimization experiments
-- **v3.0** (Future) — Distilled lightweight RM for production inference
 
 ---
 
@@ -142,12 +153,11 @@ This work builds on excellent open-source foundations:
 
 ## 📖 Additional Resources
 
-- **[MODEL_CARD.md](./MODEL_CARD.md)** — Detailed model card with architecture, training details, and risk analysis
-- **[USAGE.md](./USAGE.md)** — Inference examples, API usage, and deployment patterns
+- **[MODEL_CARD.md](./MODEL_CARD.md)** — Architecture, data, labels and limitations
+- **[USAGE.md](./USAGE.md)** — Commands for testing, training and loading a checkpoint
 - **[CONTRIBUTING.md](./CONTRIBUTING.md)** — Contribution guidelines and development setup
 
 ---
 
-**Status:** ✨ Experimental Research Release  
-**Last Updated:** December 2025  
-**Version:** 1.0.0
+**Status:** Experimental  
+**Last Updated:** December 2026

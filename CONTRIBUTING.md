@@ -46,7 +46,7 @@ Instances of abusive, harassing, or otherwise unacceptable behavior may be repor
 ### Reporting Bugs
 
 Before creating a bug report:
-1. Check the [existing issues](https://github.com/yourusername/magi-rm/issues) to avoid duplicates
+1. Check the [existing issues](https://github.com/Coder-12/magi-rm/issues) to avoid duplicates
 2. Verify you're using the latest version
 3. Collect relevant information about your environment
 
@@ -120,7 +120,7 @@ Screenshots, mockups, or examples from other projects.
 
 For questions:
 - Check existing [documentation](docs/)
-- Search [GitHub Discussions](https://github.com/yourusername/magi-rm/discussions)
+- Search [GitHub Discussions](https://github.com/Coder-12/magi-rm/discussions)
 - Open a new discussion if your question hasn't been answered
 
 ## Development Setup
