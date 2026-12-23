@@ -23,7 +23,8 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, RandomSampler, SequentialSampler
 
 from accelerate import Accelerator
-from transformers import AutoTokenizer, get_cosine_schedule_with_warmup, AdamW
+from torch.optim import AdamW
+from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
 
 from src.utils.data_utils import ORMJsonlDataset, PRMJsonlDataset, RMDataCollator
 from src.model import RewardModel

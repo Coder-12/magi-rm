@@ -15,8 +15,8 @@ Design notes / assumptions
 - The base encoder is a pretrained transformer model (decoder-only or encoder-decoder).
   We load it with `AutoModel.from_pretrained` to obtain hidden states.
 - Pooling strategy to map token-level hidden states -> example-level vector:
-    - "eos": use the hidden state at the tokenizer's eos_token_id position (preferred for causal/decode-only models).
-    - "last": use the last hidden state in the sequence (simple fallback).
+    - "last": hidden state of the last attended token (left or right padding).
+    - "eos": alias of "last".
     - "mean": mean-pool non-padded tokens.
 - PRM head: a simple MLP that outputs `max_steps` real values per example.
   - After forward, the training pipeline should apply sigmoid() to get values in [0,1].
@@ -64,6 +64,12 @@ def _mask_mean(hidden_states: torch.Tensor, attention_mask: torch.Tensor):
     summed = (hidden_states * att).sum(dim=1)  # (B, H)
     denom = att.sum(dim=1).clamp_min(1e-6)  # (B, 1)
     return summed / denom
+
+
+def _last_token_index(attention_mask: torch.Tensor) -> torch.Tensor:
+    """Index of the last attended token in each row, for left or right padding."""
+    reversed_mask = attention_mask.long().flip(dims=[1])
+    return attention_mask.size(1) - 1 - reversed_mask.argmax(dim=1)
 
 
 # -------------------------
@@ -116,7 +122,9 @@ class DualHeadRM(nn.Module):
 
         # Memory-safe weight load + dispatch across GPUs
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-        if "LOCAL_RANK" in os.environ:
+        if not torch.cuda.is_available():
+            chosen_map = {"": "cpu"}  # lets the pipeline be smoke-tested without a GPU
+        elif "LOCAL_RANK" in os.environ:
             chosen_map = {"": f"cuda:{local_rank}"}
         else:
             # single-process evaluation: force single GPU (cuda:0)
@@ -250,42 +258,14 @@ class DualHeadRM(nn.Module):
         """
         if self.pooling == "mean":
             return _mask_mean(last_hidden_state, attention_mask)
-        elif self.pooling == "last":
-            # assume right-padded; pick last non-pad token index per sample
-            lengths = attention_mask.sum(dim=1) - 1  # (B,)
-            lengths = lengths.clamp_min(0).long()
-            idx = lengths.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, last_hidden_state.size(-1))  # (B,1,H)
-            return last_hidden_state.gather(dim=1, index=idx).squeeze(1)  # (B,H)
-        elif self.pooling == "eos":
-            # try to find eos token position if input_ids provided; otherwise fallback to last
-            if input_ids is not None:
-                # try to locate eos token id (could be none)
-                # Make a best-effort: find last position where token == eos_token_id
-                eos_id = getattr(self.base.config, "eos_token_id", None)
-                if eos_id is not None:
-                    # (B, T) boolean mask where input == eos
-                    eos_mask = (input_ids == eos_id) & (attention_mask.bool())
-                    # If any eos found, take the last eos index; else fallback to last non-pad
-                    has_eos = eos_mask.any(dim=1)
-                    pooled = []
-                    for i in range(input_ids.size(0)):
-                        if has_eos[i]:
-                            pos = torch.where(eos_mask[i])[0].max()
-                            pooled.append(last_hidden_state[i, pos])
-                        else:
-                            # fallback to last non-pad
-                            last_pos = attention_mask[i].sum().clamp_min(1).long() - 1
-                            pooled.append(last_hidden_state[i, last_pos])
-                    return torch.stack(pooled, dim=0)
-
-            # fallback to "last" pooling when no input_ids available (avoid recursion)
-            lengths = attention_mask.sum(dim=1) - 1  # (B,)
-            lengths = lengths.clamp_min(0).long()
-            idx = lengths.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, last_hidden_state.size(-1))  # (B,1,H)
-            return last_hidden_state.gather(dim=1, index=idx).squeeze(1)  # (B,H)
-
-        else:
-            raise ValueError(f"Unknown pooling: {self.pooling}")
+        if self.pooling in ("last", "eos"):
+            # "eos" is kept as an alias. Searching for the EOS id is wrong for OPT: it
+            # also serves as BOS, so the only match is the first token, which in a
+            # causal model is the same for every input.
+            idx = _last_token_index(attention_mask)
+            rows = torch.arange(last_hidden_state.size(0), device=last_hidden_state.device)
+            return last_hidden_state[rows, idx.to(last_hidden_state.device)]
+        raise ValueError(f"Unknown pooling: {self.pooling}")
 
     # -------------------------
     # forward
@@ -319,7 +299,8 @@ class DualHeadRM(nn.Module):
         bsz = input_ids.size(0)
         if attention_mask is None:
             # Best-effort: assume pad_token_id == 0; callers should pass mask when possible
-            attention_mask = (input_ids != 0).long()
+            pad_id = getattr(self.base.config, "pad_token_id", None)
+            attention_mask = (input_ids != (0 if pad_id is None else pad_id)).long()
 
         # Base model forward
         base_outputs = self.base(input_ids=input_ids, attention_mask=attention_mask, return_dict=True)

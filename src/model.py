@@ -3,7 +3,7 @@
 RewardModel wrapper.
 
 - Uses a causal LM backbone (AutoModelForCausalLM) as encoder.
-- Pools last hidden states (by EOS token if present or mean pooling).
+- Pools the hidden state of the last attended token.
 - Two heads:
     - orm_head: linear -> scalar logits (BCEWithLogitsLoss)
     - prm_head: linear -> scalar regression (MSELoss)
@@ -41,40 +41,18 @@ class RewardModel(nn.Module):
     def _get_pooled_representation(self, input_ids, attention_mask, tokenizer):
         """
         Get a pooled hidden vector per sample.
-        Strategy:
-        - If tokenizer has eos_token_id, prefer last occurrence per sequence (common pattern).
-        - Otherwise, do mean pooling over masked positions.
+        Uses the last attended token. `tokenizer` is kept for call compatibility.
         """
         # forward through backbone to get hidden states
         outputs = self.backbone(input_ids=input_ids, attention_mask=attention_mask, return_dict=True)
         # last_hidden_state shape: (batch, seq_len, hidden)
         last_hidden = outputs.hidden_states[-1]  # already the final layer
-        # try to find eos positions if possible
-        eos_id = getattr(tokenizer, "eos_token_id", None)
-        if eos_id is not None:
-            # find last eos token index per sample; if none, fallback to mean pooling
-            batch_eos_vectors = []
-            input_ids_cpu = input_ids.detach().cpu().numpy()
-            has_eos = False
-            for b_idx, seq in enumerate(input_ids_cpu):
-                # find last pos of eos_id in seq
-                positions = (seq == eos_id).nonzero()[0]
-                if positions.size > 0:
-                    has_eos = True
-                    pos = int(positions[-1])
-                    vec = last_hidden[b_idx, pos, :]
-                else:
-                    vec = last_hidden[b_idx].masked_fill(~attention_mask[b_idx].unsqueeze(-1).bool(), 0.0).sum(dim=0) / (attention_mask[b_idx].sum().clamp(min=1).float())
-                batch_eos_vectors.append(vec)
-            if has_eos:
-                return torch.stack(batch_eos_vectors, dim=0)
-            # else fallback
-        # mean pooling
-        mask = attention_mask.unsqueeze(-1).to(last_hidden.dtype)
-        summed = (last_hidden * mask).sum(dim=1)
-        lengths = attention_mask.sum(dim=1).clamp(min=1).unsqueeze(-1).to(last_hidden.dtype)
-        mean_pooled = summed / lengths
-        return mean_pooled
+        # Last attended token, for left or right padding. Do not search for the EOS id:
+        # for OPT it is also BOS, so the match can be the first token for every input.
+        reversed_mask = attention_mask.long().flip(dims=[1])
+        idx = attention_mask.size(1) - 1 - reversed_mask.argmax(dim=1)
+        rows = torch.arange(last_hidden.size(0), device=last_hidden.device)
+        return last_hidden[rows, idx.to(last_hidden.device)]
 
     def forward(self, input_ids, attention_mask, tokenizer: Optional[PreTrainedTokenizerBase] = None):
         """

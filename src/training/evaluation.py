@@ -220,15 +220,16 @@ def evaluate_rm(
             diff = (step_probs - step_tg) * step_m
             mse_per_example = np.sum(diff ** 2, axis=1) / denom_safe
             mae_per_example = np.sum(np.abs(diff), axis=1) / denom_safe
-            prm_step_mse_vals.extend(mse_per_example.tolist())
-            prm_step_mae_vals.extend(mae_per_example.tolist())
+            has_steps = denom > 0  # ORM-only rows must not enter PRM metrics
+            prm_step_mse_vals.extend(mse_per_example[has_steps].tolist())
+            prm_step_mae_vals.extend(mae_per_example[has_steps].tolist())
 
             # aggregated PRM (mean and product) predictions & targets
             # mean
             mean_pred = np.sum(step_probs * step_m, axis=1) / denom_safe
             mean_tgt = np.sum(step_tg * step_m, axis=1) / denom_safe
-            prm_mean_preds.extend(mean_pred.tolist())
-            prm_mean_targets.extend(mean_tgt.tolist())
+            prm_mean_preds.extend(mean_pred[has_steps].tolist())
+            prm_mean_targets.extend(mean_tgt[has_steps].tolist())
 
             # product: use same safe product used in losses (mean-normalized log-sum)
             # implement numerically stable product in numpy
@@ -244,12 +245,12 @@ def evaluate_rm(
             log_tgt_mean = np.sum(log_tg, axis=1) / n_valid
             prod_tgt = np.exp(log_tgt_mean)
 
-            prm_prod_preds.extend(prod_pred.tolist())
-            prm_prod_targets.extend(prod_tgt.tolist())
+            prm_prod_preds.extend(prod_pred[has_steps].tolist())
+            prm_prod_targets.extend(prod_tgt[has_steps].tolist())
 
             # consistency per-example (MSE between ORM prob and PRM agg)
             consistency = (orm_prob - prod_pred) ** 2
-            consistency_losses.extend(consistency.tolist())
+            consistency_losses.extend(consistency[has_steps].tolist())
 
             total_examples += step_probs.shape[0]
 

@@ -9,5 +9,6 @@ numpy
 loguru
 pandas
 scikit-learn
+psutil
 tqdm
 sentence_transformers

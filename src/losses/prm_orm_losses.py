@@ -260,6 +260,15 @@ def combined_prm_orm_loss(
     Returns:
         total_loss (scalar), components dict (detached tensors and diagnostics)
     """
+    # Compute the loss in float32. The model returns float16 outputs, and mixing them
+    # with float32 targets made backward fail ("Found dtype Float but expected Half").
+    orm_logits, step_preds = orm_logits.float(), step_preds.float()
+    orm_targets = orm_targets.float()
+    if step_confidence is not None:
+        step_confidence = step_confidence.float()
+    if chain_confidence is not None:
+        chain_confidence = chain_confidence.float()
+
     MAX_LOGIT = 15.0  # sigmoid(±15) = [3e-7, 0.9999997], perfectly stable
     orm_logits = torch.clamp(orm_logits, -MAX_LOGIT, MAX_LOGIT)
     step_preds = torch.clamp(step_preds, -MAX_LOGIT, MAX_LOGIT)
@@ -312,22 +321,22 @@ def combined_prm_orm_loss(
     orm_prob = torch.sigmoid(orm_logits.view(-1))
     consistency_per_example = F.mse_loss(orm_prob, pred_prm_agg.detach(), reduction="none")  # (B,)
 
-    # --- apply chain_confidence weighting if provided
+    # --- PRM and consistency terms use only examples that have step labels.
+    # ORM-only rows have an all-zero step mask: including them dilutes the PRM losses
+    # and makes the consistency term push their ORM probability toward zero.
+    has_steps = (step_mask.sum(dim=1) > 0).float()
+    weights = has_steps
     if chain_confidence is not None:
         chain_confidence = chain_confidence.view(-1).float()
         # ensure same batch size
         assert chain_confidence.shape[0] == prm_step_per_example.shape[0], "chain_confidence batch size mismatch"
-        # weight per-example losses by chain_confidence for PRM-related losses
-        prm_step_loss = (prm_step_per_example * chain_confidence).sum() / (chain_confidence.sum().clamp_min(1.0))
-        prm_mean_loss = (prm_mean_per_example * chain_confidence).sum() / (chain_confidence.sum().clamp_min(1.0))
-        prm_prod_loss = (prm_prod_per_example * chain_confidence).sum() / (chain_confidence.sum().clamp_min(1.0))
-        consistency_loss = (consistency_per_example * chain_confidence).sum() / (chain_confidence.sum().clamp_min(1.0))
-    else:
-        # fallback to batch mean (backwards compatible)
-        prm_step_loss = prm_step_per_example.mean()
-        prm_mean_loss = prm_mean_per_example.mean()
-        prm_prod_loss = prm_prod_per_example.mean()
-        consistency_loss = consistency_per_example.mean()
+        weights = chain_confidence * has_steps
+    denom = weights.sum().clamp_min(1.0)
+
+    prm_step_loss = (prm_step_per_example * weights).sum() / denom
+    prm_mean_loss = (prm_mean_per_example * weights).sum() / denom
+    prm_prod_loss = (prm_prod_per_example * weights).sum() / denom
+    consistency_loss = (consistency_per_example * weights).sum() / denom
 
     # --- Combine (ORM not scaled by chain_confidence; PRM terms scaled by lambdas)
     total = (
@@ -350,8 +359,8 @@ def combined_prm_orm_loss(
         "prm_prod_loss": prm_prod_loss.detach(),
         "consistency_loss": consistency_loss.detach(),
         "total_loss": total.detach(),
-        "prm_mean_pred_mean": aggregate_prm_mean(step_probs, step_mask).detach().mean(),
-        "prm_prod_pred_mean": pred_prm_agg.detach().mean(),
+        "prm_mean_pred_mean": (aggregate_prm_mean(step_probs, step_mask) * has_steps).detach().sum() / has_steps.sum().clamp_min(1.0),
+        "prm_prod_pred_mean": (pred_prm_agg * has_steps).detach().sum() / has_steps.sum().clamp_min(1.0),
         "orm_prob_mean": orm_prob.detach().mean(),
     }
 

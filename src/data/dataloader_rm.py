@@ -50,6 +50,8 @@ class RewardDataset(Dataset):
     ):
         self.path = path
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, use_fast=True)
+        # Long solutions keep their end (final steps and answer), not their start.
+        self.tokenizer.truncation_side = "left"
         self.max_length = max_length
 
         self.data = []

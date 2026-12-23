@@ -145,7 +145,7 @@ def train_rm(config_path: str):
     # ------------------------------------------------------
     train_dataset, val_dataset = load_rm_datasets(cfg["data"])
     train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True) if use_ddp else None
-    val_sampler = DistributedSampler(val_dataset, num_replicas=world_size, rank=rank, shuffle=False) if use_ddp else None
+    val_sampler = None  # rank 0 evaluates the whole validation set
 
     train_loader = DataLoader(
         train_dataset,
@@ -173,7 +173,7 @@ def train_rm(config_path: str):
     model = DualHeadRM(
         base_model_name=cfg["base_model"],
         max_steps=cfg["data"]["max_steps"],
-        pooling="eos",
+        pooling="last",
         hidden_dropout=0.1,
         freeze_base=cfg.get("freeze_base", True),
         device=device,
@@ -347,12 +347,12 @@ def train_rm(config_path: str):
     print("MEMORY CHECK BEFORE TRAINING:")
     print("=" * 60)
     print(f"CPU RAM: {psutil.virtual_memory().percent}% used")
-    print(
-        f"GPU 0: {torch.cuda.memory_allocated(0) / 1e9:.1f} GB / {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB")
-    print(
-        f"GPU 1: {torch.cuda.memory_allocated(1) / 1e9:.1f} GB / {torch.cuda.get_device_properties(1).total_memory / 1e9:.1f} GB")
+    for i in range(torch.cuda.device_count()):
+        print(f"GPU {i}: {torch.cuda.memory_allocated(i) / 1e9:.1f} GB / "
+              f"{torch.cuda.get_device_properties(i).total_memory / 1e9:.1f} GB")
     print("=" * 60 + "\n")
 
+    stop_flag = torch.zeros(1, device=device)
     for epoch in range(cfg["train"]["epochs"]):
         if use_ddp:
             train_sampler.set_epoch(epoch)
@@ -473,7 +473,7 @@ def train_rm(config_path: str):
                             optimizer.zero_grad(set_to_none=True)
                             torch.cuda.empty_cache()
                             # new — use model dtype to avoid float/half mismatch
-                            total_loss = torch.tensor(0.0, device=device, dtype=next(model.parameters()).dtype)
+                            total_loss = None
                     break
                 except RuntimeError as e:
                     if "out of memory" not in str(e).lower():
@@ -499,6 +499,8 @@ def train_rm(config_path: str):
                     # or set a flag to re-fetch current index. For simplicity, break to outer loop to pick up new loader.
                     raise RuntimeError("[OOM Recovery] Recreated dataloaders. Please restart epoch loop to continue.")
 
+            if total_loss is None:
+                continue
             if total_loss.device != device:
                 total_loss = total_loss.to(device=device)
             if total_loss.dtype != model_dtype:
@@ -559,6 +561,9 @@ def train_rm(config_path: str):
                 # EMA update (apply on rank 0 only or on all ranks if desired)
                 ema_update_every = cfg["train"].get("ema_update_every", 1)
                 if ema_model is not None and (global_step % ema_update_every == 0):
+                    # Warm up the decay. A fixed 0.999 over a few hundred steps leaves
+                    # the EMA mostly equal to the randomly initialized heads.
+                    decay = min(ema_decay, (1.0 + global_step) / (10.0 + global_step))
                     with torch.no_grad():
                         # handle DDP model.module vs plain model
                         msd = model.module.state_dict() if isinstance(model, DDP) else model.state_dict()
@@ -567,7 +572,7 @@ def train_rm(config_path: str):
                                 # copy model param to CPU and cast to float32 (safe & consistent)
                                 model_param_cpu = msd[k_param].detach().to("cpu", non_blocking=True).float()
                                 # ema_v is already float32 on CPU; inplace update
-                                ema_v.copy_(ema_decay * ema_v + (1.0 - ema_decay) * model_param_cpu)
+                                ema_v.copy_(decay * ema_v + (1.0 - decay) * model_param_cpu)
 
             batches_seen += 1
             avg_loss = running_loss / max(1, batches_seen)
@@ -591,7 +596,7 @@ def train_rm(config_path: str):
         # --------------------------------------------------
         if (not use_ddp) or rank == 0:
             # use EMA model for evaluation if available, otherwise the current model
-            eval_model = ema_model if ema_model is not None else model
+            eval_model = ema_model if ema_model is not None else (model.module if isinstance(model, DDP) else model)
             # IMPORTANT: if ema_model was kept on CPU to save GPU memory, move to device temporarily here (optional).
             # use EMA model for evaluation if available, otherwise the current model
 
@@ -626,7 +631,8 @@ def train_rm(config_path: str):
                     logger.log(f"[Eval] Warning: could not move eval_model to {device}: {e}")
 
             # IMPORTANT: if ema_model was kept on CPU to save GPU memory, move back after evaluation
-            metrics = evaluate_rm(eval_model, val_loader, lambda_dict, device=device, verbose=True)
+            # Unramped weights, so the validation loss is comparable across epochs.
+            metrics = evaluate_rm(eval_model, val_loader, cfg["loss_weights"], device=device, verbose=True)
             time.sleep(1)
 
             if _ema_moved_to_device:
@@ -682,7 +688,7 @@ def train_rm(config_path: str):
                 logger.log(f"⚠️ No improvement ({no_improve}/{patience})")
                 if no_improve >= patience:
                     logger.log(f"⛔ Early stopping at epoch {epoch + 1} — no improvement for {patience} epochs")
-                    break
+                    stop_flag += 1
 
             # Save checkpoint (epoch)
             out_dir = os.path.join(run_dir, "checkpoints")
@@ -715,7 +721,10 @@ def train_rm(config_path: str):
 
         # ensure synchronization before next epoch
         if use_ddp:
+            dist.broadcast(stop_flag, src=0)
             dist.barrier()
+        if stop_flag.item():
+            break
 
     run_dir = cfg.get("logging", {}).get("run_dir", "runs")
     if os.path.exists(run_dir):
